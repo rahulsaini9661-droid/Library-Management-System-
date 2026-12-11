@@ -1,32 +1,15 @@
-"""JECRC Library Management System. Run with Python 3.9 or later."""
+"""Standalone Streamlit practical. Every browser session gets its own demo database."""
 import csv
 import hashlib
 import hmac
 import io
 import secrets
 import sqlite3
-import threading
-import webbrowser
-from contextlib import closing
 from datetime import date, timedelta
-from html import escape
-from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
-ROOT = Path(__file__).resolve().parent
-DATABASE = ROOT / 'library.db'
-sessions = {}
+import streamlit as st
+
 today = date.today
-
-
-def connect():
-    db = sqlite3.connect(DATABASE)
-    db.row_factory = sqlite3.Row
-    db.execute('PRAGMA foreign_keys=ON')
-    return db
-
 
 def digest(password, salt):
     return hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(salt), 180000).hex()
@@ -37,9 +20,9 @@ def add_user(db, name, role, password):
     db.execute('INSERT INTO users VALUES(?,?,?,?)', (name, role, salt, digest(password, salt)))
 
 
-def initialize():
-    with closing(connect()) as db, db:
-        db.executescript((ROOT / 'schema.sql').read_text())
+def initialize(db):
+    with db:
+        db.executescript("CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,role TEXT NOT NULL,salt TEXT NOT NULL,hash TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS books(id INTEGER PRIMARY KEY,title TEXT NOT NULL,author TEXT NOT NULL,subject TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS copies(id INTEGER PRIMARY KEY,book INTEGER NOT NULL REFERENCES books,shelf TEXT NOT NULL,source TEXT DEFAULT 'Opening stock');\nCREATE TABLE IF NOT EXISTS loans(id INTEGER PRIMARY KEY,copy INTEGER NOT NULL REFERENCES copies,member TEXT NOT NULL REFERENCES users,issued TEXT DEFAULT CURRENT_DATE,due TEXT NOT NULL,returned TEXT,renewed INTEGER DEFAULT 0,fine INTEGER DEFAULT 0,paid INTEGER DEFAULT 0);\nCREATE UNIQUE INDEX IF NOT EXISTS one_open_loan ON loans(copy) WHERE returned IS NULL;\nCREATE TABLE IF NOT EXISTS holds(id INTEGER PRIMARY KEY AUTOINCREMENT,book INTEGER NOT NULL REFERENCES books,member TEXT NOT NULL REFERENCES users, UNIQUE(book,member));\nCREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,stamp TEXT DEFAULT CURRENT_TIMESTAMP,actor TEXT,member TEXT,event TEXT);\nCREATE TABLE IF NOT EXISTS policy(key TEXT PRIMARY KEY,value INTEGER NOT NULL);\nINSERT OR IGNORE INTO policy VALUES ('daily',2),('days',14);\n")
         if db.execute('SELECT COUNT(*) FROM users').fetchone()[0]:
             return
         for name, role in [('admin','Admin'), ('librarian','Librarian'), ('student','Student'), ('faculty','Faculty')]:
@@ -54,92 +37,9 @@ def initialize():
         db.execute('INSERT INTO loans(copy,member,due) VALUES(1,?,?)',('student',today()-timedelta(days=3)))
 
 
-def e(value):
-    return escape(str(value), quote=True)
-
-
-def field(name, label, kind='text', value=''):
-    return f'<label>{e(label)}<input required name="{name}" type="{kind}" value="{e(value)}" maxlength="160"></label>'
-
-
-def select(name, label, choices):
-    options = ''.join(f'<option value="{e(k)}">{e(v)}</option>' for k,v in choices)
-    return f'<label>{label}<select name="{name}" required>{options}</select></label>'
-
-
-def table(headers, rows):
-    body = ''.join('<tr>'+''.join('<td>'+e(v)+'</td>' for v in row)+'</tr>' for row in rows)
-    return '<div class="scroll"><table><thead><tr>'+''.join('<th>'+e(h)+'</th>' for h in headers)+'</tr></thead><tbody>'+body+'</tbody></table></div>' if body else '<p>No records yet.</p>'
-
-
 LEDGER = """SELECT l.id,b.title,c.id,l.member,l.due,coalesce(l.returned,'On loan'),
     l.fine,l.paid FROM loans l JOIN copies c ON l.copy=c.id JOIN books b ON c.book=b.id"""
 HEAD = ['Loan','Title','Copy','Member','Due','Return','Fine ₹','Paid ₹']
-
-
-def page(db, session, query, message=''):
-    user, role, token = session
-    staff = role in ('Admin','Librarian')
-    def form(action, fields, button):
-        return f'<form method="post"><input type="hidden" name="action" value="{action}"><input type="hidden" name="token" value="{token}">{fields}<button>{e(button)}</button></form>'
-    def panel(title, content):
-        return '<section><h2>'+e(title)+'</h2>'+content+'</section>'
-    nav = [('catalog','Catalogue')]
-    if user:
-        nav.append(('desk','Circulation' if staff else 'My account'))
-    if staff:
-        nav += [('stock','Inventory'),('reports','Reports')]
-    if role=='Admin':
-        nav.append(('admin','Administration'))
-    tab = query.get('tab','catalog')
-    if tab not in dict(nav):
-        tab='catalog'
-    controls = form('logout','', 'Sign out') if user else ''
-    content = ''
-    if tab=='catalog':
-        q = query.get('q','')
-        rows = db.execute("""SELECT b.id,b.title,b.author,b.subject,c.id,c.shelf,
-            CASE WHEN l.id IS NULL THEN 'On shelf' ELSE 'On loan' END FROM books b
-            JOIN copies c ON c.book=b.id LEFT JOIN loans l ON l.copy=c.id AND l.returned IS NULL
-            WHERE (b.title || ' ' || b.author || ' ' || b.subject) LIKE ? ORDER BY b.title,c.id""",('%'+q+'%',))
-        content=panel('Public access catalogue','<form method="get"><label>Title, author or subject<input name="q" value="'+e(q)+'"></label><button>Search</button><a href="/">Clear</a></form>'+table(['Book','Title','Author','Subject','Copy','Shelf','Availability'],rows))
-        if not user:
-            content += panel('Sign in',form('login',field('name','Username')+field('password','Password','password'),'Sign in'))
-            content += panel('Student registration',form('register',field('name','Choose username')+field('password','Password (8+ characters)','password'),'Register'))
-    elif tab=='desk':
-        members = list(db.execute("SELECT name,name FROM users WHERE role IN ('Student','Faculty') ORDER BY name"))
-        if staff:
-            available=db.execute('SELECT c.id,b.title || " · copy " || c.id FROM copies c JOIN books b ON b.id=c.book WHERE c.id NOT IN (SELECT copy FROM loans WHERE returned IS NULL)')
-            content +=panel('Issue a copy',form('issue',select('member','Member',members)+select('copy','Available copy',available),'Issue book'))
-        else:
-            content+=panel('Library card',f'<strong>{e(user)}</strong> · {e(role)} membership')
-        filt,args=('',()) if staff else (' WHERE l.member=?',(user,))
-        content+=panel('Loan ledger',table(HEAD,db.execute(LEDGER+filt+' ORDER BY l.id DESC',args)))
-        active=list(db.execute("SELECT id,id || ' · ' || member FROM loans l WHERE returned IS NULL"+('' if staff else ' AND member=?'),args))
-        if active:
-            content+=panel('Manage loan',form('renew',select('id','Active loan',active),'Renew')+(form('return',select('id','Active loan',active),'Return copy') if staff else ''))
-        if staff:
-            balances=list(db.execute("SELECT id,id || ' · ' || member || ' · ₹' || (fine-paid) FROM loans WHERE fine>paid"))
-            if balances:
-                content+=panel('Record cash payment',form('pay',select('id','Outstanding balance',balances),'Collect full balance'))
-        else:
-            content+=panel('Reserve a title',form('hold',select('book','Title',db.execute('SELECT id,title FROM books ORDER BY title')),'Join queue'))
-        holds=list(db.execute('SELECT h.id,b.title,h.member FROM holds h JOIN books b ON b.id=h.book'+('' if staff else ' WHERE h.member=?')+' ORDER BY h.id',args))
-        content+=panel('Reservation queue',table(['Queue ticket','Title','Member'],holds)+(form('cancel',select('id','Ticket',[(r[0],r[0]) for r in holds]),'Cancel reservation') if holds else ''))
-        content+=panel('Activity notifications',table(['Time (UTC)','Member','Message'],db.execute('SELECT stamp,member,event FROM activity'+('' if staff else ' WHERE member=?')+' ORDER BY id DESC LIMIT 40',args)))
-    elif tab=='stock':
-        content=panel('Catalogue a new title',form('book',field('title','Title')+field('author','Author')+field('subject','Subject')+field('shelf','First copy shelf'),'Add title and copy'))
-        content+=panel('Receive another copy',form('copy',select('book','Title',db.execute('SELECT id,title FROM books'))+field('shelf','Shelf')+field('source','Vendor or donor'),'Receive copy'))
-    elif tab=='reports':
-        metrics=[(label,db.execute(sql).fetchone()[0]) for label,sql in [('Physical copies','select count(*) from copies'),('Active loans','select count(*) from loans where returned is null'),('Overdue loans',"select count(*) from loans where returned is null and due<date('now','localtime')"),('Cash collected (₹)','select coalesce(sum(paid),0) from loans'),('Outstanding fines (₹)','select coalesce(sum(fine-paid),0) from loans')]]
-        content=panel('Library summary',table(['Measure','Total'],metrics))+panel('Circulation report','<a href="/report.csv">Download CSV for Excel</a> · <button onclick="window.print()">Print / save PDF</button>'+table(HEAD,db.execute(LEDGER)))
-    elif tab=='admin':
-        content=panel('Borrowing policy',form('policy',''.join(field(key,label,'number',value) for (key,value),label in zip(db.execute('SELECT key,value FROM policy ORDER BY key'),['Daily fine (₹)','Loan days'])),'Save policy'))
-        content+=panel('Create account',form('account',field('name','Username')+field('password','Password (8+ characters)','password')+select('role','Role',[(r,r) for r in ['Student','Faculty','Librarian','Admin']]),'Create'))
-        content+=panel('User directory',table(['Username','Role'],db.execute('SELECT name,role FROM users')))
-        content+=panel('Audit history',table(['UTC','Actor','Action'],db.execute('SELECT stamp,actor,event FROM activity ORDER BY id DESC LIMIT 100')))
-    links=''.join(f'<a class="{("selected" if k==tab else "")}" href="/?tab={k}">{v}</a>' for k,v in nav)
-    return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>JECRC Library</title><link rel="stylesheet" href="/style.css"><header><div><small>JECRC · JAIPUR</small><h1>Library Management System</h1></div><div>'+e(user or 'Public catalogue')+' '+e(role)+' '+controls+'</div></header><main><nav>'+links+'</nav>'+('<p class="notice" role="status">'+e(message)+'</p>' if message else '')+content+'</main></html>')
 
 
 def perform(db, user, role, data):
@@ -238,86 +138,166 @@ def register(db,name,role,password):
     add_user(db,name,role,password)
 
 
-class Handler(BaseHTTPRequestHandler):
-    def session(self):
-        cookie=SimpleCookie()
-        cookie.load(self.headers.get('Cookie',''))
-        sid=cookie['sid'].value if 'sid' in cookie else ''
-        if sid not in sessions:
-            sid=secrets.token_urlsafe(32)
-            sessions[sid]=('','',secrets.token_urlsafe(32))
-        return sid
 
-    def send(self,body,kind,sid):
-        self.send_response(200)
-        self.send_header('Content-Type',kind)
-        self.send_header('Cache-Control','no-store')
-        self.send_header('Set-Cookie','sid='+sid+'; HttpOnly; SameSite=Strict; Path=/')
-        self.end_headers()
-        self.wfile.write(body)
+st.set_page_config(page_title="JECRC Library", layout="wide")
+if "db" not in st.session_state:
+    database = sqlite3.connect(":memory:", check_same_thread=False)
+    database.row_factory = sqlite3.Row
+    database.execute("PRAGMA foreign_keys=ON")
+    initialize(database)
+    st.session_state.db = database
+db = st.session_state.db
+user, role = st.session_state.get("identity", ("", ""))
+staff = role in ("Admin", "Librarian")
+st.title("JECRC Library Management System")
+st.caption("Practical demo · Each browser session has its own sample library. Refreshing can reset your records.")
+if "notice" in st.session_state:
+    st.success(st.session_state.pop("notice"))
 
-    def do_GET(self):
-        sid=self.session()
-        parts=urlsplit(self.path)
-        with closing(connect()) as db:
-            if parts.path=='/style.css':
-                return self.send((ROOT/'style.css').read_bytes(),'text/css',sid)
-            if parts.path=='/report.csv' and sessions[sid][1] in ('Admin','Librarian'):
-                out=io.StringIO()
-                writer=csv.writer(out)
-                writer.writerow(HEAD)
-                for row in db.execute(LEDGER):
-                    writer.writerow([("'"+v if isinstance(v,str) and v.startswith(('=','+','-','@')) else v) for v in row])
-                return self.send(out.getvalue().encode('utf-8-sig'),'text/csv; charset=utf-8',sid)
-            if parts.path!='/':
-                return self.send_error(404)
-            q={k:v[0] for k,v in parse_qs(parts.query).items()}
-            self.send(page(db,sessions[sid],q,q.get('msg','')).encode(),'text/html; charset=utf-8',sid)
 
-    def do_POST(self):
-        sid=self.session()
-        user,role,token=sessions[sid]
-        length=int(self.headers.get('Content-Length',0))
-        if length>8192:
-            return self.send_error(413)
-        data={k:v[0] for k,v in parse_qs(self.rfile.read(length).decode()).items()}
-        if not hmac.compare_digest(data.get('token','').encode(),token.encode()):
-            return self.send_error(403)
-        tab=parse_qs(urlsplit(self.path).query).get('tab',['catalog'])[0]
-        try:
-            with closing(connect()) as db, db:
-                action=data.get('action')
-                if action=='login':
-                    account=db.execute('SELECT * FROM users WHERE name=?',(data.get('name',''),)).fetchone()
-                    if not account or not hmac.compare_digest(digest(data.get('password',''),account['salt']),account['hash']):
-                        raise ValueError('Check username and password.')
-                    del sessions[sid]
-                    sid=secrets.token_urlsafe(32)
-                    sessions[sid]=(account['name'],account['role'],secrets.token_urlsafe(32))
-                    tab,msg='desk','Signed in.'
-                elif action=='logout':
-                    del sessions[sid]
-                    sid=self.session()
-                    tab,msg='catalog','Signed out.'
-                elif action=='register' and not user:
-                    register(db,data.get('name','').strip(),'Student',data.get('password',''))
-                    msg='Account created. Sign in below.'
+def done(message):
+    st.session_state.notice = message
+    st.rerun()
+
+
+def act(action, **fields):
+    try:
+        with db:
+            message = perform(db, user, role, dict(action=action, **{k:str(v) for k,v in fields.items()}))
+    except (sqlite3.IntegrityError, ValueError) as err:
+        st.error(str(err))
+    else:
+        done(message)
+
+
+def grid(sql, args=(), headers=None):
+    cursor = db.execute(sql, args)
+    names = headers or [item[0] for item in cursor.description]
+    rows = [dict(zip(names, row)) for row in cursor]
+    if rows:
+        st.dataframe(rows, hide_index=True)
+    else:
+        st.caption("No records yet.")
+
+
+def pick(label, sql, key):
+    choices = dict(db.execute(sql))
+    return st.selectbox(label, list(choices), format_func=choices.get, key=key)
+
+
+if not user:
+    st.sidebar.header("Demo sign-in")
+    st.sidebar.caption("Accounts: admin, librarian, student, faculty. Password: Library@123")
+    with st.sidebar.form("login"):
+        name = st.text_input("Username")
+        password = st.text_input("Password", type="password")
+        if st.form_submit_button("Sign in"):
+            row = db.execute("SELECT * FROM users WHERE name=?", (name.strip(),)).fetchone()
+            if row and hmac.compare_digest(digest(password,row["salt"]),row["hash"]):
+                st.session_state.identity = (row["name"],row["role"])
+                done("Signed in.")
+            st.error("Check username and password.")
+    with st.expander("Register student"):
+        with st.form("register"):
+            name=st.text_input("Choose username")
+            password=st.text_input("Choose password",type="password")
+            if st.form_submit_button("Register"):
+                try:
+                    with db:
+                        register(db,name.strip(),"Student",password)
+                except (ValueError,sqlite3.IntegrityError) as err:
+                    st.error(str(err))
                 else:
-                    msg=perform(db,user,role,data)
-        except ValueError as err:
-            msg=str(err)
-        except sqlite3.IntegrityError:
-            msg='Duplicate or unavailable record. Check your selection.'
-        from urllib.parse import urlencode
-        self.send_response(303)
-        self.send_header('Location','/?'+urlencode({'tab':tab,'msg':msg}))
-        self.send_header('Set-Cookie','sid='+sid+'; HttpOnly; SameSite=Strict; Path=/')
-        self.end_headers()
+                    done("Registered. Sign in to continue.")
+else:
+    st.sidebar.write(f"{user} · {role}")
+    if st.sidebar.button("Sign out"):
+        del st.session_state.identity
+        done("Signed out.")
 
-
-if __name__=='__main__':
-    initialize()
-    with HTTPServer(('127.0.0.1',8000),Handler) as server:
-        print('JECRC Library running at http://127.0.0.1:8000  |  Ctrl+C to stop',flush=True)
-        threading.Timer(0.6,webbrowser.open,args=('http://127.0.0.1:8000',)).start()
-        server.serve_forever()
+sections=["Catalogue"]
+if user:
+    sections.append("Circulation" if staff else "My account")
+if staff:
+    sections.extend(["Inventory","Reports"])
+if role=="Admin":
+    sections.append("Administration")
+section=st.sidebar.radio("Open section",sections)
+st.header(section)
+if section=="Catalogue":
+    search=st.text_input("Search title, author or subject")
+    grid("""SELECT b.title AS Title,b.author AS Author,b.subject AS Subject,c.id AS Copy,c.shelf AS Shelf,
+    CASE WHEN l.id IS NULL THEN 'On shelf' ELSE 'On loan' END AS Availability FROM books b
+    JOIN copies c ON c.book=b.id LEFT JOIN loans l ON c.id=l.copy AND l.returned IS NULL
+    WHERE (b.title || ' ' || b.author || ' ' || b.subject) LIKE ? ORDER BY b.title""",('%'+search+'%',))
+elif section in ("Circulation","My account"):
+    if staff:
+        member=pick("Borrower","SELECT name,name FROM users WHERE role IN ('Faculty','Student')","member")
+        copy=pick("Available copy","SELECT c.id,b.title || ' · copy ' || c.id FROM copies c JOIN books b ON b.id=c.book WHERE c.id NOT IN (SELECT copy FROM loans WHERE returned IS NULL)","copy")
+        if st.button("Issue copy",disabled=copy is None):
+            act("issue",member=member,copy=copy)
+    else:
+        st.write(f"Library card · {user} · {role}")
+    condition,args=("",()) if staff else (" WHERE l.member=?",(user,))
+    grid(LEDGER+condition,args,HEAD)
+    loans=dict(db.execute("SELECT l.id,b.title || ' · ' || l.member FROM loans l JOIN copies c ON c.id=l.copy JOIN books b ON b.id=c.book WHERE returned IS NULL"+("" if staff else " AND l.member=?"),args))
+    if loans:
+        loan=st.selectbox("Active loan",list(loans),format_func=loans.get)
+        if st.button("Renew loan"):
+            act("renew",id=loan)
+        if staff and st.button("Return copy"):
+            act("return",id=loan)
+    if staff:
+        balance=pick("Unpaid fine","SELECT id,member || ' · ₹' || (fine-paid) FROM loans WHERE fine>paid","fine")
+        if st.button("Record full cash payment",disabled=balance is None):
+            act("pay",id=balance)
+    else:
+        book=pick("Reserve a title","SELECT id,title FROM books","reserve")
+        if st.button("Join queue"):
+            act("hold",book=book)
+    st.subheader("Reservations")
+    tickets=dict(db.execute("SELECT h.id,b.title || ' · ' || h.member FROM holds h JOIN books b ON b.id=h.book"+("" if staff else " WHERE h.member=?")+" ORDER BY h.id",args))
+    if tickets:
+        ticket=st.selectbox("Queue tickets",list(tickets),format_func=tickets.get)
+        if st.button("Cancel reservation"):
+            act("cancel",id=ticket)
+    else:
+        st.caption("Queue is empty.")
+    st.subheader("Activity")
+    grid("SELECT stamp,member,event FROM activity"+("" if staff else " WHERE member=?")+" ORDER BY id DESC",args)
+elif section=="Inventory":
+    with st.form("new_title"):
+        fields={k:st.text_input(k.title()) for k in ("title","author","subject","shelf")}
+        if st.form_submit_button("Add title and first copy"):
+            act("book",**fields)
+    with st.form("receive"):
+        book=pick("Existing title","SELECT id,title FROM books","receive_title")
+        shelf=st.text_input("Copy shelf")
+        source=st.text_input("Vendor or donor")
+        if st.form_submit_button("Receive copy"):
+            act("copy",book=book,shelf=shelf,source=source)
+elif section=="Reports":
+    grid("""SELECT count(*) AS Loans, count(CASE WHEN returned IS NULL THEN 1 END) AS Active,
+    coalesce(sum(fine-paid),0) AS Outstanding, coalesce(sum(paid),0) AS Collected FROM loans""")
+    grid(LEDGER,headers=HEAD)
+    output=io.StringIO()
+    writer=csv.writer(output)
+    writer.writerow(HEAD)
+    for row in db.execute(LEDGER):
+        writer.writerow([("'"+v if isinstance(v,str) and v.startswith(('=','+','-','@')) else v) for v in row])
+    st.download_button("Download circulation CSV",output.getvalue().encode("utf-8-sig"),"circulation.csv","text/csv")
+elif section=="Administration":
+    policy=dict(db.execute("SELECT key,value FROM policy"))
+    with st.form("policy"):
+        days=st.number_input("Loan days",1,365,policy["days"])
+        daily=st.number_input("Daily fine (₹)",1,365,policy["daily"])
+        if st.form_submit_button("Save policy"):
+            act("policy",days=days,daily=daily)
+    with st.form("create"):
+        name=st.text_input("Account name")
+        password=st.text_input("New password",type="password")
+        target=st.selectbox("Role",["Student","Faculty","Librarian","Admin"])
+        if st.form_submit_button("Create account"):
+            act("account",name=name,password=password,role=target)
+    grid("SELECT name,role FROM users")
+    grid("SELECT stamp,actor,event FROM activity ORDER BY id DESC")
